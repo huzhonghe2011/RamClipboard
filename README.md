@@ -61,7 +61,7 @@ Portable ZIP 已经包含 RamClip 所需的 LLVM-MinGW 运行库文件，普通�
 | 快捷键                 | 功能                 |
 | ------------------- | ------------------ |
 | ``Alt + ` ``        | 打开 / 关闭 RamClip 界面 |
-| `Alt + C`           | 将当前选中的内容添加为槽位 1    |
+| `Alt + C`           | 将当前选中的纯文字添加为槽位 1    |
 | `Alt + V`           | 全局粘贴槽位 1           |
 | `Alt + Z`           | 删除槽位 1             |
 | `Alt + 1`           | 切换当前槽位             |
@@ -78,30 +78,19 @@ Portable ZIP 已经包含 RamClip 所需的 LLVM-MinGW 运行库文件，普通�
 
 ## RamClip 如何处理系统剪贴板？
 
-RamClip 的槽位内容保存在程序内存中。
+RamClip 的槽位内容保存在程序内存中。Alt+C 直接从支持的控件读取纯文字选区，系统剪贴板保持原状。支持提供 UI Automation 文字选区的控件以及经典 Win32 Edit 控件。Alt+C 暂时无法采集富文本格式、图片或文件选区。Alt+2 仍可读取当前 Windows 剪贴板中的文字、图片和文件列表等可保存格式。
 
 使用粘贴功能时，RamClip 会：
 
-1. 备份当前 Windows 系统剪贴板。
-2. 临时将指定槽位写入系统剪贴板。
-3. 向当前目标窗口发送粘贴操作。
-4. 在粘贴完成后恢复之前的系统剪贴板。
+1. 保存可恢复的原剪贴板格式。遇到无法可靠保存的格式时，取消本次操作。
+2. 先设置 Windows 历史和云同步排除标记，再临时写入槽位内容。
+3. 发送粘贴按键，并在等待目标程序读取后恢复原内容。原来为空时恢复为空。其他程序在这期间写入的新内容会保留。
 
-连续粘贴时，RamClip 会尽量复用原始剪贴板备份。
-
-如果恢复前检测到系统剪贴板已经被其他程序或用户修改，RamClip 会避免用旧备份覆盖较新的剪贴板内容。
+连续粘贴可复用原始备份。系统剪贴板被占用时，RamClip 会保留备份并重试。Alt+3 会把带排除标记的内容留在当前系统剪贴板。历史记录中的现有条目不受影响。
 
 ## 关于数据
 
-RamClip **不会持久化保存槽位内容**。
-
-退出程序后：
-
-* 文字槽位不会保存
-* 图片槽位不会保存
-* 文件列表槽位不会保存
-
-所有槽位数据随程序退出而释放。
+RamClip **不会持久化保存槽位内容**。槽位删除和正常退出时，RamClip 用 Windows `SecureZeroMemory` 擦除自己持有的可写内容。临时粘贴和格式转换使用的可写缓冲区也会在释放或复用前擦除。Windows、渲染库及目标应用持有的副本，留由各自管理。
 
 对于较大的图片、文件列表或其他剪贴板数据，RamClip 会占用相应的内存空间。
 
@@ -166,10 +155,10 @@ SHA256SUMS.txt
 RamClip 使用：
 
 * C++20
-* LLVM-MinGW
-* PowerShell 构建脚本
+* LLVM-MinGW `20260616` UCRT 版（Clang 22.1.8，与 GitHub Actions 一致）
+* PowerShell 7.4 或更新版本（`pwsh`）
 
-确保 LLVM-MinGW 编译器已经加入 `PATH`。
+下载并解压 [LLVM-MinGW 20260616 UCRT Windows 工具链](https://github.com/mstorsjo/llvm-mingw/releases/tag/20260616)，将解压目录下的 `bin` 加入 `PATH`。构建脚本已包含 UI Automation 所需的 Windows 系统链接库 `ole32` 和 `oleaut32`。
 
 ### 编译全部架构
 
@@ -199,12 +188,23 @@ dist/
 
 GitHub Actions 也会自动构建 Windows x64 与 ARM64 产物。
 
+### 仅编译 EXE
+
+下列命令在仓库根目录执行，生成依赖工具链运行库的 EXE。
+
+```powershell
+New-Item -ItemType Directory -Force .\dist | Out-Null
+x86_64-w64-mingw32-clang++.exe -std=c++20 -O2 -DNDEBUG -municode -mwindows -mguard=cf -Wl,--no-insert-timestamp .\RamClip.cpp -o .\dist\RamClip-win-x64.exe -ld2d1 -ldwrite -lgdi32 -luser32 -lshell32 -lole32 -loleaut32
+aarch64-w64-mingw32-clang++.exe -std=c++20 -O2 -DNDEBUG -municode -mwindows -mguard=cf -Wl,--no-insert-timestamp .\RamClip.cpp -o .\dist\RamClip-win-arm64.exe -ld2d1 -ldwrite -lgdi32 -luser32 -lshell32 -lole32 -loleaut32
+```
+
 ## 技术实现
 
 RamClip 主要使用：
 
 * Win32 API
 * Windows Clipboard API
+* Windows UI Automation
 * Direct2D
 * DirectWrite
 * GDI

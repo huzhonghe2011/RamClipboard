@@ -17,6 +17,9 @@
 #include <shellapi.h>
 #include <d2d1.h>
 #include <dwrite.h>
+#include <oleauto.h>
+#include <process.h>
+#include <uiautomationclient.h>
 
 #include <algorithm>
 #include <climits>
@@ -25,8 +28,11 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
+#include <optional>
 #include <string>
-#include <unordered_set>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -34,11 +40,15 @@
 #define BI_ALPHABITFIELDS 6
 #endif
 
+#ifdef _MSC_VER
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+#endif
 
 static constexpr wchar_t kAppTitle[] = L"RamClip";
 
@@ -70,15 +80,37 @@ static_assert(offsetof(DropFilesHeader, fWide) == 16);
 static_assert(sizeof(wchar_t) == 2, "RamClip expects the Windows UTF-16 ABI");
 
 
+// Vector storage has no inline string buffer. Erase the entire allocation,
+// including spare capacity, on destruction, move-assignment and growth.
+template<class T>
+struct SecureAllocator {
+    using value_type = T;
+    using is_always_equal = std::true_type;
+
+    SecureAllocator() noexcept = default;
+    template<class U> SecureAllocator(const SecureAllocator<U>&) noexcept {}
+
+    T* allocate(size_t count) { return std::allocator<T>{}.allocate(count); }
+    void deallocate(T* data, size_t count) noexcept {
+        SecureZeroMemory(data, count * sizeof(T));
+        std::allocator<T>{}.deallocate(data, count);
+    }
+    bool operator==(const SecureAllocator&) const noexcept { return true; }
+};
+
+using SecureBytes = std::vector<std::uint8_t, SecureAllocator<std::uint8_t>>;
+using SecureText = std::vector<wchar_t, SecureAllocator<wchar_t>>;
+using TextView = std::wstring_view;
+
 struct ClipFormatData {
     UINT format = 0;
-    std::vector<std::uint8_t> bytes;
+    SecureBytes bytes;
 };
 
 struct PreviewImage {
     int width = 0;
     int height = 0;
-    std::vector<std::uint8_t> bgra; // BGRA, alpha 255
+    SecureBytes bgra; // BGRA, alpha 255
     bool valid() const { return width > 0 && height > 0 && !bgra.empty(); }
 };
 
@@ -90,9 +122,13 @@ enum class PreviewKind {
 };
 
 struct ClipSlot {
+    ClipSlot() = default;
+    ClipSlot(ClipSlot&&) noexcept = default;
+    ClipSlot& operator=(ClipSlot&&) noexcept = default;
+
     std::vector<ClipFormatData> formats;
     PreviewKind previewKind = PreviewKind::Generic;
-    std::wstring previewText;
+    SecureText previewText;
     PreviewImage previewImage;
     std::wstring typeLabel;
 };
@@ -103,27 +139,9 @@ struct LayoutItem {
     int slotIndex = -1;
 };
 
-struct ClipboardBackup {
-    ClipSlot slot;
-    bool valid = false;
-    bool wasEmpty = true;
-};
-
-enum class PastePhase {
-    None,
-    RestoreClipboard
-};
-
-enum class CaptureSelectionPhase {
-    None,
-    WaitModifiers,
-    WaitClipboard
-};
-
 static HWND g_hwnd = nullptr;
 static HWND g_instructionHwnd = nullptr;
 static HWND g_pasteTarget = nullptr;
-static HWND g_captureTarget = nullptr;
 
 static ID2D1Factory* g_d2dFactory = nullptr;
 static IDWriteFactory* g_dwFactory = nullptr;
@@ -188,17 +206,6 @@ static constexpr UINT WM_APP_OUTSIDE_CLICK = WM_APP + 1;
 
 static std::wstring g_status;
 
-static PastePhase g_pastePhase = PastePhase::None;
-static int g_pasteRestoreTicks = 0;
-static int g_pasteRestoreDelayTicks = 25;
-static DWORD g_pasteTempSequence = 0;
-static ClipboardBackup g_pasteBackup;
-
-static CaptureSelectionPhase g_captureSelectionPhase = CaptureSelectionPhase::None;
-static int g_captureSelectionTicks = 0;
-static DWORD g_captureSequenceBefore = 0;
-static ClipboardBackup g_captureBackup;
-
 enum HotkeyId {
     HK_TOGGLE = 100,
     HK_ADD = 101,
@@ -227,7 +234,7 @@ static const wchar_t* kInstructions =
     L"Alt+`：打开/关闭界面\n"
     L"剪贴板槽位位于右上角\n"
     L"点击可切换槽位\n"
-    L"Alt+C：将当前选中内容添加为槽位 1\n"
+    L"Alt+C：将当前选中文字添加为槽位 1\n"
     L"Alt+V：全局粘贴槽位 1（可连续触发）\n"
     L"Alt+Z：删除槽位 1\n"
     L"Alt+1：切换槽位\n"
@@ -238,13 +245,25 @@ static const wchar_t* kInstructions =
     L"Ctrl+Alt+1：全局粘贴当前槽位并删除（可连续触发）\n"
     L"Ctrl+Alt+`：退出程序";
 
-static bool OpenClipboardRetry(HWND owner) {
-    for (int i = 0; i < 12; ++i) {
-        if (OpenClipboard(owner)) return true;
-        Sleep(8);
+class ClipboardLock {
+public:
+    explicit ClipboardLock(int attempts = 1) {
+        for (int i = 0; i < attempts; ++i) {
+            if (OpenClipboard(g_hwnd)) {
+                opened_ = true;
+                return;
+            }
+            if (i + 1 < attempts) Sleep(8);
+        }
     }
-    return false;
-}
+    ~ClipboardLock() { if (opened_) CloseClipboard(); }
+    ClipboardLock(const ClipboardLock&) = delete;
+    ClipboardLock& operator=(const ClipboardLock&) = delete;
+    explicit operator bool() const { return opened_; }
+
+private:
+    bool opened_ = false;
+};
 
 static const ClipFormatData* FindFormat(const ClipSlot& slot, UINT fmt) {
     for (const auto& f : slot.formats) {
@@ -253,133 +272,65 @@ static const ClipFormatData* FindFormat(const ClipSlot& slot, UINT fmt) {
     return nullptr;
 }
 
-static std::wstring BytesToWideText(const std::vector<std::uint8_t>& b) {
-    if (b.size() < sizeof(wchar_t)) return {};
-
-    const size_t count = b.size() / sizeof(wchar_t);
-    std::wstring out;
-    out.reserve(std::min<size_t>(count, 4096));
-
-    for (size_t i = 0; i < count; ++i) {
-        wchar_t ch = L'\0';
-        std::memcpy(
-            &ch,
-            b.data() + i * sizeof(wchar_t),
-            sizeof(wchar_t)
-        );
-        if (ch == L'\0') break;
-        out.push_back(ch);
+static size_t Utf16End(const SecureBytes& bytes, size_t offset) {
+    while (bytes.size() - offset >= sizeof(wchar_t) &&
+           (bytes[offset] != 0 || bytes[offset + 1] != 0)) {
+        offset += sizeof(wchar_t);
     }
-
-    return out;
+    return offset;
 }
 
-static std::wstring AnsiToWide(const char* s, size_t len) {
-    if (!s || len == 0) return {};
-    int need = MultiByteToWideChar(CP_ACP, 0, s, static_cast<int>(len), nullptr, 0);
-    if (need <= 0) return {};
-    std::wstring out(static_cast<size_t>(need), L'\0');
-    MultiByteToWideChar(CP_ACP, 0, s, static_cast<int>(len), out.data(), need);
-    return out;
+static void AppendUtf16(SecureText& text, const std::uint8_t* source, size_t length) {
+    if (!length) return;
+    const size_t start = text.size();
+    text.resize(start + length);
+    std::memcpy(text.data() + start, source, length * sizeof(wchar_t));
 }
 
-static std::wstring FileListPreview(
-    const std::vector<std::uint8_t>& b,
-    int* outCount = nullptr
-) {
-    if (outCount) {
-        *outCount = 0;
+static void AppendAnsi(SecureText& text, const char* source, int length) {
+    const int count = MultiByteToWideChar(CP_ACP, 0, source, length, nullptr, 0);
+    if (count <= 0) return;
+    const size_t start = text.size();
+    text.resize(start + count);
+    if (!MultiByteToWideChar(CP_ACP, 0, source, length, text.data() + start, count)) {
+        SecureZeroMemory(text.data() + start, count * sizeof(wchar_t));
+        text.resize(start);
     }
+}
 
-    // Some LLVM-MinGW header combinations do not expose the system file-drop header typedef.
-    // Copy the compatible 20-byte header instead of aliasing byte storage.
-    if (b.size() < sizeof(DropFilesHeader)) {
-        return {};
-    }
+static SecureText FileListPreview(const SecureBytes& bytes, int& count) {
+    count = 0;
+    if (bytes.size() < sizeof(DropFilesHeader)) return {};
 
-    DropFilesHeader df{};
-    std::memcpy(&df, b.data(), sizeof(df));
+    DropFilesHeader header{};
+    std::memcpy(&header, bytes.data(), sizeof(header));
+    if (header.pFiles < sizeof(header) || header.pFiles >= bytes.size()) return {};
 
-    if (df.pFiles < sizeof(DropFilesHeader) ||
-        static_cast<size_t>(df.pFiles) >= b.size()) {
-        return {};
-    }
-
-    const size_t payloadOffset = static_cast<size_t>(df.pFiles);
-    std::wstring out;
-    int count = 0;
+    SecureText out;
     constexpr int maxShown = 8;
+    const size_t unit = header.fWide ? sizeof(wchar_t) : 1;
+    for (size_t start = header.pFiles; bytes.size() - start >= unit;) {
+        const auto* path = bytes.data() + start;
+        const size_t end = header.fWide
+            ? Utf16End(bytes, start)
+            : static_cast<size_t>(std::find(path, bytes.data() + bytes.size(), 0) - bytes.data());
+        if (end == start) break;
 
-    if (df.fWide) {
-        const size_t payloadBytes = b.size() - payloadOffset;
-        const size_t codeUnits = payloadBytes / sizeof(wchar_t);
-
-        size_t pos = 0;
-        while (pos < codeUnits) {
-            std::wstring path;
-
-            for (; pos < codeUnits; ++pos) {
-                wchar_t ch = L'\0';
-                std::memcpy(
-                    &ch,
-                    b.data() + payloadOffset +
-                        pos * sizeof(wchar_t),
-                    sizeof(wchar_t)
-                );
-
-                if (ch == L'\0') {
-                    ++pos;
-                    break;
-                }
-
-                path.push_back(ch);
-            }
-
-            if (path.empty()) {
-                break;
-            }
-
-            ++count;
-            if (count <= maxShown) {
-                if (!out.empty()) out += L"\n";
-                out += path;
+        if (++count <= maxShown) {
+            if (!out.empty()) out.push_back(L'\n');
+            if (header.fWide) {
+                AppendUtf16(out, path, (end - start) / unit);
+            } else {
+                AppendAnsi(out, reinterpret_cast<const char*>(path), static_cast<int>(end - start));
             }
         }
-    } else {
-        const char* p = reinterpret_cast<const char*>(
-            b.data() + payloadOffset
-        );
-        const size_t remain = b.size() - payloadOffset;
-        size_t pos = 0;
-
-        while (pos < remain) {
-            const size_t start = pos;
-            while (pos < remain && p[pos] != '\0') {
-                ++pos;
-            }
-
-            if (pos == start) {
-                break;
-            }
-
-            ++count;
-            if (count <= maxShown) {
-                if (!out.empty()) out += L"\n";
-                out += AnsiToWide(p + start, pos - start);
-            }
-
-            if (pos < remain) ++pos;
-        }
+        if (bytes.size() - end < unit) break;
+        start = end + unit;
     }
-
     if (count > maxShown) {
-        out += L"\n…";
+        out.push_back(L'\n');
+        out.push_back(L'…');
     }
-
-    if (outCount) {
-        *outCount = count;
-    }
-
     return out;
 }
 
@@ -409,7 +360,7 @@ static bool CheckedMulSize(
 }
 
 static bool ReadBitmapInfoHeader(
-    const std::vector<std::uint8_t>& b,
+    const SecureBytes& b,
     BITMAPINFOHEADER& h
 ) {
     if (b.size() < sizeof(BITMAPINFOHEADER)) {
@@ -427,7 +378,7 @@ static bool ReadBitmapInfoHeader(
 }
 
 static size_t DIBBitsOffset(
-    const std::vector<std::uint8_t>& b,
+    const SecureBytes& b,
     const BITMAPINFOHEADER& h
 ) {
     size_t offset = static_cast<size_t>(h.biSize);
@@ -468,7 +419,7 @@ static size_t DIBBitsOffset(
 }
 
 static bool ValidateDIBPayload(
-    const std::vector<std::uint8_t>& b,
+    const SecureBytes& b,
     BITMAPINFOHEADER& h,
     size_t& bitsOffset,
     int& srcW,
@@ -559,7 +510,7 @@ static bool ValidateDIBPayload(
     return true;
 }
 
-static PreviewImage PreviewFromDIB(const std::vector<std::uint8_t>& b) {
+static PreviewImage PreviewFromDIB(const SecureBytes& b) {
     PreviewImage out;
 
     BITMAPINFOHEADER h{};
@@ -600,6 +551,7 @@ static PreviewImage PreviewFromDIB(const std::vector<std::uint8_t>& b) {
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
 
+    SecureBytes preview(static_cast<size_t>(dstW) * dstH * 4u);
     void* pixels = nullptr;
     HDC dc = CreateCompatibleDC(nullptr);
     if (!dc) return out;
@@ -632,46 +584,41 @@ static PreviewImage PreviewFromDIB(const std::vector<std::uint8_t>& b) {
         SRCCOPY
     );
 
-    if (copied != GDI_ERROR && copied != 0) {
+    GdiFlush();
+    if (copied != static_cast<int>(GDI_ERROR) && copied != 0) {
         out.width = dstW;
         out.height = dstH;
-        out.bgra.resize(
-            static_cast<size_t>(dstW) *
-            static_cast<size_t>(dstH) *
-            4u
-        );
-        std::memcpy(
-            out.bgra.data(),
-            pixels,
-            out.bgra.size()
-        );
+        std::memcpy(preview.data(), pixels, preview.size());
+        out.bgra = std::move(preview);
 
         for (size_t i = 3; i < out.bgra.size(); i += 4) {
             out.bgra[i] = 255;
         }
     }
 
+    SecureZeroMemory(pixels, static_cast<size_t>(dstW) * dstH * 4u);
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
     return out;
 }
 
-static bool BitmapToDIBV5(HBITMAP hbmp, std::vector<std::uint8_t>& out) {
+static bool BitmapToDIBV5(HBITMAP hbmp, SecureBytes& out) {
     if (!hbmp) return false;
 
     BITMAP bm{};
     if (!GetObjectW(hbmp, sizeof(bm), &bm)) return false;
 
     const int w = bm.bmWidth;
+    if (bm.bmHeight == INT_MIN) return false;
     const int h = std::abs(bm.bmHeight);
     if (w <= 0 || h <= 0) return false;
 
-    const size_t pixelBytes = static_cast<size_t>(w) * h * 4;
-    if (pixelBytes > 512ull * 1024ull * 1024ull) return false;
+    size_t pixelBytes = 0;
+    if (!CheckedMulSize(static_cast<size_t>(w) * 4u, h, pixelBytes) ||
+        pixelBytes > 512ull * 1024ull * 1024ull) return false;
 
-    out.resize(sizeof(BITMAPV5HEADER) + pixelBytes);
-    std::memset(out.data(), 0, sizeof(BITMAPV5HEADER));
+    out = SecureBytes(sizeof(BITMAPV5HEADER) + pixelBytes);
 
     auto* v5 = reinterpret_cast<BITMAPV5HEADER*>(out.data());
     v5->bV5Size = sizeof(BITMAPV5HEADER);
@@ -689,7 +636,7 @@ static bool BitmapToDIBV5(HBITMAP hbmp, std::vector<std::uint8_t>& out) {
 
     HDC dc = GetDC(nullptr);
     if (!dc) {
-        out.clear();
+        out = SecureBytes{};
         return false;
     }
 
@@ -704,8 +651,8 @@ static bool BitmapToDIBV5(HBITMAP hbmp, std::vector<std::uint8_t>& out) {
     );
     ReleaseDC(nullptr, dc);
 
-    if (lines == 0) {
-        out.clear();
+    if (lines != h) {
+        out = SecureBytes{};
         return false;
     }
 
@@ -722,12 +669,30 @@ static std::wstring RegisteredFormatName(UINT fmt) {
     return {};
 }
 
-static bool IsGlobalMemoryClipboardFormat(UINT fmt) {
+static constexpr size_t kPerFormatLimit = 256ull * 1024ull * 1024ull;
+static constexpr size_t kTotalLimit = 512ull * 1024ull * 1024ull;
+
+struct ClipboardPolicyFormats {
+    UINT exclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    UINT history = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+    UINT cloud = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
+
+    bool valid() const { return exclude && history && cloud; }
+    bool contains(UINT format) const { return format == exclude || format == history || format == cloud; }
+};
+
+static const ClipboardPolicyFormats& ClipboardPolicy() {
+    static const ClipboardPolicyFormats formats;
+    return formats;
+}
+
+static bool IsGlobalMemoryClipboardFormat(UINT fmt, TextView name) {
     switch (fmt) {
     case CF_BITMAP:
     case CF_PALETTE:
     case CF_METAFILEPICT:
     case CF_ENHMETAFILE:
+    case CF_OWNERDISPLAY:
     case CF_DSPBITMAP:
     case CF_DSPMETAFILEPICT:
     case CF_DSPENHMETAFILE:
@@ -736,262 +701,325 @@ static bool IsGlobalMemoryClipboardFormat(UINT fmt) {
         break;
     }
 
-    if (fmt >= CF_GDIOBJFIRST &&
-        fmt <= CF_GDIOBJLAST) {
+    // These formats can carry live handles, streams or indexes into an OLE
+    // data object. A byte copy cannot recreate that provider.
+    return !(fmt >= CF_PRIVATEFIRST && fmt <= CF_GDIOBJLAST) &&
+        name != L"FileContents" && name != L"Embed Source" &&
+        name != L"Embedded Object" && name != L"Link Source";
+}
+
+static bool ReadClipboardFormats(
+    std::vector<ClipFormatData>& formats,
+    bool requireRestorable,
+    std::wstring& error
+) {
+    std::vector<ClipFormatData> captured;
+    size_t total = 0;
+    bool hasBitmap = false;
+    bool hasOleMetadata = false;
+    auto incomplete = [&] {
+        error = L"当前系统剪贴板含有无法安全备份的格式";
         return false;
+    };
+
+    for (UINT fmt = 0;;) {
+        SetLastError(ERROR_SUCCESS);
+        fmt = EnumClipboardFormats(fmt);
+        if (!fmt) {
+            if (GetLastError() == ERROR_SUCCESS) break;
+            error = L"无法枚举系统剪贴板格式";
+            return false;
+        }
+        if (ClipboardPolicy().contains(fmt)) continue;
+        if (fmt == CF_BITMAP) {
+            hasBitmap = true;
+            continue;
+        }
+
+        const auto name = fmt >= 0xC000 ? RegisteredFormatName(fmt) : std::wstring{};
+        // The copied Win32 formats stand on their own. OLE ownership metadata
+        // must not be republished as if the old data object were still alive.
+        if (name == L"Ole Private Data" || name == L"DataObject") {
+            hasOleMetadata = true;
+            continue;
+        }
+        if (!IsGlobalMemoryClipboardFormat(fmt, name)) {
+            if (requireRestorable) return incomplete();
+            continue;
+        }
+
+        const auto handle = static_cast<HGLOBAL>(GetClipboardData(fmt));
+        const SIZE_T size = handle ? GlobalSize(handle) : 0;
+        if (!size || size > kPerFormatLimit || size > kTotalLimit - total) {
+            if (requireRestorable) return incomplete();
+            continue;
+        }
+
+        ClipFormatData data{fmt, SecureBytes(size)};
+        const void* source = GlobalLock(handle);
+        if (!source) {
+            if (requireRestorable) return incomplete();
+            continue;
+        }
+        std::memcpy(data.bytes.data(), source, size);
+        GlobalUnlock(handle);
+
+        total += size;
+        captured.push_back(std::move(data));
     }
 
+    if (hasBitmap && std::none_of(captured.begin(), captured.end(), [](const auto& data) {
+            return data.format == CF_DIB || data.format == CF_DIBV5;
+        })) {
+        ClipFormatData data{CF_DIBV5, {}};
+        auto bitmap = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));
+        if (BitmapToDIBV5(bitmap, data.bytes) && data.bytes.size() <= kTotalLimit - total) {
+            captured.push_back(std::move(data));
+        } else if (requireRestorable) {
+            return incomplete();
+        }
+    }
+
+    if (requireRestorable && hasOleMetadata && captured.empty()) return incomplete();
+    formats = std::move(captured);
     return true;
 }
 
-static bool CaptureClipboard(ClipSlot& slot, std::wstring& error) {
-    slot = ClipSlot{};
-    error.clear();
-
-    if (!OpenClipboardRetry(g_hwnd)) {
-        error = L"无法打开剪贴板（可能正被其他程序占用）";
-        return false;
-    }
-
-    std::unordered_set<UINT> captured;
-    size_t totalCopied = 0;
-    constexpr size_t kPerFormatLimit = 256ull * 1024ull * 1024ull;
-    constexpr size_t kTotalLimit = 512ull * 1024ull * 1024ull;
-
-    UINT fmt = 0;
-    for (;;) {
-        SetLastError(ERROR_SUCCESS);
-        const UINT next = EnumClipboardFormats(fmt);
-
-        if (next == 0) {
-            const DWORD enumError = GetLastError();
-            if (enumError != ERROR_SUCCESS) {
-                CloseClipboard();
-                slot = ClipSlot{};
-                error =
-                    L"枚举剪贴板格式失败（错误 " +
-                    std::to_wstring(enumError) +
-                    L"）";
-                return false;
-            }
-            break;
-        }
-
-        fmt = next;
-
-        if (!IsGlobalMemoryClipboardFormat(fmt)) {
-            continue;
-        }
-
-        HANDLE h = GetClipboardData(fmt);
-        if (!h) continue;
-
-        SIZE_T sz = GlobalSize(static_cast<HGLOBAL>(h));
-        if (sz == 0 ||
-            sz > kPerFormatLimit ||
-            totalCopied + sz > kTotalLimit) {
-            continue;
-        }
-
-        void* p = GlobalLock(static_cast<HGLOBAL>(h));
-        if (!p) continue;
-
-        ClipFormatData data;
-        data.format = fmt;
-        data.bytes.resize(sz);
-        std::memcpy(data.bytes.data(), p, sz);
-        GlobalUnlock(static_cast<HGLOBAL>(h));
-
-        totalCopied += sz;
-        captured.insert(fmt);
-        slot.formats.push_back(std::move(data));
-    }
-
-    // If the source only provides CF_BITMAP, convert it to a portable DIBV5 block.
-    if (captured.find(CF_DIBV5) == captured.end() &&
-        captured.find(CF_DIB) == captured.end() &&
-        IsClipboardFormatAvailable(CF_BITMAP)) {
-        HBITMAP hbmp = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));
-        std::vector<std::uint8_t> dibv5;
-        if (BitmapToDIBV5(hbmp, dibv5)) {
-            ClipFormatData f;
-            f.format = CF_DIBV5;
-            f.bytes = std::move(dibv5);
-            slot.formats.push_back(std::move(f));
-            captured.insert(CF_DIBV5);
-        }
-    }
-
-    CloseClipboard();
-
-    if (slot.formats.empty()) {
-        error = L"当前剪贴板没有可保存的数据";
-        return false;
-    }
-
-    // Preview priority: real files -> image -> Unicode text -> generic.
-    if (const ClipFormatData* files = FindFormat(slot, CF_HDROP)) {
+static void BuildSlotPreview(ClipSlot& slot) {
+    if (const auto* files = FindFormat(slot, CF_HDROP)) {
         int count = 0;
-        slot.previewText = FileListPreview(files->bytes, &count);
+        slot.previewText = FileListPreview(files->bytes, count);
         slot.previewKind = PreviewKind::Files;
         slot.typeLabel = L"文件";
-        if (count > 0) {
-            slot.typeLabel += L" · " + std::to_wstring(count) + L" 项";
-        }
-        return true;
+        if (count > 0) slot.typeLabel += L" · " + std::to_wstring(count) + L" 项";
+        return;
     }
 
-    if (const ClipFormatData* dibv5 = FindFormat(slot, CF_DIBV5)) {
-        slot.previewImage = PreviewFromDIB(dibv5->bytes);
-        if (slot.previewImage.valid()) {
-            slot.previewKind = PreviewKind::Image;
-            slot.typeLabel = L"图片";
-            return true;
-        }
-    }
-    if (const ClipFormatData* dib = FindFormat(slot, CF_DIB)) {
-        slot.previewImage = PreviewFromDIB(dib->bytes);
-        if (slot.previewImage.valid()) {
-            slot.previewKind = PreviewKind::Image;
-            slot.typeLabel = L"图片";
-            return true;
+    for (UINT format : {CF_DIBV5, CF_DIB}) {
+        if (const auto* image = FindFormat(slot, format)) {
+            slot.previewImage = PreviewFromDIB(image->bytes);
+            if (slot.previewImage.valid()) {
+                slot.previewKind = PreviewKind::Image;
+                slot.typeLabel = L"图片";
+                return;
+            }
         }
     }
 
-    if (const ClipFormatData* text = FindFormat(slot, CF_UNICODETEXT)) {
-        slot.previewText = BytesToWideText(text->bytes);
+    if (const auto* text = FindFormat(slot, CF_UNICODETEXT)) {
+        AppendUtf16(slot.previewText, text->bytes.data(), Utf16End(text->bytes, 0) / sizeof(wchar_t));
         slot.previewKind = PreviewKind::Text;
         slot.typeLabel = L"文字";
-        return true;
+        return;
     }
 
     slot.previewKind = PreviewKind::Generic;
     slot.typeLabel = L"剪贴板数据 · " + std::to_wstring(slot.formats.size()) + L" 种格式";
-
-    // Show a useful registered format name if available.
-    for (const auto& f : slot.formats) {
-        if (f.format >= 0xC000) {
-            auto n = RegisteredFormatName(f.format);
-            if (!n.empty()) {
-                slot.previewText = n;
-                break;
+    for (const auto& data : slot.formats) {
+        if (data.format >= 0xC000) {
+            auto name = RegisteredFormatName(data.format);
+            if (!name.empty()) {
+                slot.previewText.assign(name.begin(), name.end());
+                return;
             }
         }
     }
-    if (slot.previewText.empty()) slot.previewText = L"无可预览内容";
+    constexpr TextView unavailable = L"无可预览内容";
+    slot.previewText.assign(unavailable.begin(), unavailable.end());
+}
+
+static bool CaptureClipboard(ClipSlot& slot, std::wstring& error) {
+    ClipSlot captured;
+    try {
+        {
+            ClipboardLock lock(12);
+            if (!lock) {
+                error = L"无法打开剪贴板（可能正被其他程序占用）";
+                return false;
+            }
+            if (!ReadClipboardFormats(captured.formats, false, error)) return false;
+        }
+        if (captured.formats.empty()) {
+            error = L"当前剪贴板没有可保存的数据";
+            return false;
+        }
+        BuildSlotPreview(captured);
+        slot = std::move(captured);
+        return true;
+    } catch (const std::bad_alloc&) {
+        error = L"内存不足，无法保存剪贴板";
+        return false;
+    }
+}
+
+struct WipeGlobal {
+    void operator()(HGLOBAL handle) const noexcept {
+        const SIZE_T size = GlobalSize(handle);
+        if (void* data = GlobalLock(handle)) {
+            SecureZeroMemory(data, size);
+            GlobalUnlock(handle);
+        }
+        GlobalFree(handle);
+    }
+};
+
+struct ClipboardBlock {
+    UINT format;
+    std::unique_ptr<void, WipeGlobal> memory;
+};
+
+using PreparedClipboard = std::vector<ClipboardBlock>;
+
+static bool PrepareClipboardBlock(
+    PreparedClipboard& prepared, UINT format, const void* data, size_t size
+) {
+    if (!format || !size) return false;
+    ClipboardBlock block{format, {}};
+    block.memory.reset(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size));
+    if (!block.memory) return false;
+    void* target = GlobalLock(block.memory.get());
+    if (!target) return false;
+    std::memcpy(target, data, size);
+    GlobalUnlock(block.memory.get());
+    prepared.push_back(std::move(block));
     return true;
 }
 
-static bool PutSlotOnClipboard(const ClipSlot& slot, std::wstring& error) {
-    error.clear();
-    if (slot.formats.empty()) {
-        error = L"该槽位没有可用数据";
+static bool PrepareClipboard(
+    const std::vector<ClipFormatData>& formats, PreparedClipboard& prepared
+) {
+    if (formats.empty()) return true;
+    const auto& policy = ClipboardPolicy();
+    constexpr DWORD exclusion = 1; // Presence of this format excludes the entire item.
+    if (!policy.valid() ||
+        !PrepareClipboardBlock(prepared, policy.exclude, &exclusion, sizeof(exclusion))) {
         return false;
     }
-
-    if (!OpenClipboardRetry(g_hwnd)) {
-        error = L"无法打开剪贴板";
-        return false;
-    }
-
-    if (!EmptyClipboard()) {
-        CloseClipboard();
-        error = L"无法清空剪贴板";
-        return false;
-    }
-
-    int successCount = 0;
-    std::unordered_set<UINT> emitted;
-
-    for (const auto& f : slot.formats) {
-        if (f.bytes.empty()) continue;
-        if (!emitted.insert(f.format).second) continue;
-
-        HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, f.bytes.size());
-        if (!h) continue;
-        void* p = GlobalLock(h);
-        if (!p) {
-            GlobalFree(h);
-            continue;
-        }
-        std::memcpy(p, f.bytes.data(), f.bytes.size());
-        GlobalUnlock(h);
-
-        if (SetClipboardData(f.format, h)) {
-            ++successCount; // clipboard now owns h
-        } else {
-            GlobalFree(h);
+    for (const auto& data : formats) {
+        if (policy.contains(data.format)) continue;
+        if (!PrepareClipboardBlock(prepared, data.format, data.bytes.data(), data.bytes.size())) {
+            return false;
         }
     }
+    return prepared.size() > 1;
+}
 
-    CloseClipboard();
-
-    if (successCount == 0) {
-        error = L"无法写入剪贴板";
-        return false;
+// Called with the clipboard open. If the exclusion format fails, no payload
+// is published. A restore retry resumes with the first untransferred block.
+static bool PublishClipboard(PreparedClipboard& prepared) {
+    for (auto& block : prepared) {
+        if (!block.memory) continue;
+        if (!SetClipboardData(block.format, block.memory.get())) return false;
+        block.memory.release(); // Ownership transfers to Windows.
     }
     return true;
 }
 
+struct ClipboardLoan {
+    std::optional<PreparedClipboard> backup;
+    ULONGLONG restoreAt = 0;
+    ULONGLONG reportAt = 0;
+    bool restoring = false;
+};
 
-static bool SaveClipboardBackup(ClipboardBackup& backup, std::wstring& error) {
-    backup = ClipboardBackup{};
-    error.clear();
+static ClipboardLoan g_clipboardLoan;
+static bool g_exitPending = false;
 
-    SetLastError(ERROR_SUCCESS);
-    const int formatCount = CountClipboardFormats();
+enum class RestoreResult { Restored, Replaced, Retry };
 
-    if (formatCount == 0) {
-        const DWORD countError = GetLastError();
-        if (countError != ERROR_SUCCESS) {
-            error =
-                L"无法查询系统剪贴板格式（错误 " +
-                std::to_wstring(countError) +
-                L"）";
+static void FinishClipboardLoan() {
+    g_clipboardLoan = ClipboardLoan{};
+    KillTimer(g_hwnd, TIMER_PASTE);
+}
+
+static RestoreResult RestoreOpenClipboard() {
+    // The check and all writes share one OpenClipboard lock. A writer must
+    // take ownership with EmptyClipboard. A reader can synthesize alternate
+    // formats and change the sequence number without taking ownership.
+    if (GetClipboardOwner() != g_hwnd) {
+        FinishClipboardLoan();
+        return RestoreResult::Replaced;
+    }
+    if (!g_clipboardLoan.restoring) {
+        if (!EmptyClipboard()) return RestoreResult::Retry;
+        g_clipboardLoan.restoring = true;
+    }
+    if (!PublishClipboard(*g_clipboardLoan.backup)) return RestoreResult::Retry;
+    FinishClipboardLoan();
+    return RestoreResult::Restored;
+}
+
+static RestoreResult RestoreClipboardLoan() {
+    ClipboardLock lock;
+    return lock ? RestoreOpenClipboard() : RestoreResult::Retry;
+}
+
+static void ScheduleClipboardRestore(DWORD delay) {
+    const ULONGLONG now = GetTickCount64();
+    g_clipboardLoan.restoreAt = now + delay;
+    g_clipboardLoan.reportAt = now + 3000;
+}
+
+static bool WriteSlotToClipboard(const ClipSlot& slot, DWORD restoreDelay, std::wstring& error) {
+    try {
+        PreparedClipboard payload;
+        if (slot.formats.empty() || !PrepareClipboard(slot.formats, payload)) {
+            error = L"无法准备受保护的剪贴板数据";
             return false;
         }
 
-        backup.valid = true;
-        backup.wasEmpty = true;
+        ClipboardLock lock(12);
+        if (!lock) {
+            error = L"无法打开系统剪贴板";
+            return false;
+        }
+
+        if (g_clipboardLoan.backup && GetClipboardOwner() != g_hwnd) FinishClipboardLoan();
+        if (g_clipboardLoan.restoring) {
+            error = L"正在恢复上一项操作的系统剪贴板";
+            return false;
+        }
+
+        std::optional<PreparedClipboard> backup;
+        if (!g_clipboardLoan.backup) {
+            std::vector<ClipFormatData> original;
+            if (!ReadClipboardFormats(original, true, error)) return false;
+            if (!PrepareClipboard(original, backup.emplace())) {
+                error = L"无法准备系统剪贴板备份";
+                return false;
+            }
+            // Schedule recovery before changing any system data.
+            if (!SetTimer(g_hwnd, TIMER_PASTE, 20, nullptr)) {
+                error = L"无法启动剪贴板恢复计时器";
+                return false;
+            }
+        }
+        if (!EmptyClipboard()) {
+            if (backup) KillTimer(g_hwnd, TIMER_PASTE);
+            error = L"无法替换系统剪贴板";
+            return false;
+        }
+        if (backup) g_clipboardLoan.backup = std::move(backup);
+
+        if (!PublishClipboard(payload)) {
+            ScheduleClipboardRestore(0);
+            const auto result = RestoreOpenClipboard();
+            error = result == RestoreResult::Retry
+                ? L"写入受保护的剪贴板失败，正在重试恢复原内容"
+                : L"写入受保护的剪贴板失败，已恢复原内容";
+            return false;
+        }
+
+        if (restoreDelay) {
+            ScheduleClipboardRestore(restoreDelay);
+        } else {
+            FinishClipboardLoan(); // Alt+3 explicitly leaves the export on Windows' clipboard.
+        }
         return true;
-    }
-
-    ClipSlot snapshot;
-    if (!CaptureClipboard(snapshot, error)) {
-        if (error.empty()) error = L"无法临时保存系统剪贴板";
+    } catch (const std::bad_alloc&) {
+        error = L"内存不足，无法准备系统剪贴板操作";
         return false;
     }
-
-    backup.slot = std::move(snapshot);
-    backup.valid = true;
-    backup.wasEmpty = false;
-    return true;
-}
-
-static bool RestoreClipboardBackup(const ClipboardBackup& backup, std::wstring& error) {
-    error.clear();
-    if (!backup.valid) {
-        error = L"没有可恢复的系统剪贴板快照";
-        return false;
-    }
-
-    if (!backup.wasEmpty) {
-        return PutSlotOnClipboard(backup.slot, error);
-    }
-
-    if (!OpenClipboardRetry(g_hwnd)) {
-        error = L"无法打开剪贴板以恢复为空状态";
-        return false;
-    }
-
-    const BOOL ok = EmptyClipboard();
-    CloseClipboard();
-
-    if (!ok) {
-        error = L"无法恢复原来的空剪贴板";
-        return false;
-    }
-    return true;
 }
 
 static void UpdatePasteTargetFromForeground() {
@@ -1042,7 +1070,15 @@ static void EnsurePanelsTopmost(bool forceRefresh = false) {
 }
 
 
+static void WipePanelSurface() {
+    if (g_dibBits) {
+        GdiFlush();
+        SecureZeroMemory(g_dibBits, static_cast<size_t>(g_surfaceW) * g_surfaceH * 4u);
+    }
+}
+
 static void DestroySurface() {
+    WipePanelSurface();
     if (g_memDC) {
         if (g_oldBitmap) SelectObject(g_memDC, g_oldBitmap);
         if (g_dib) DeleteObject(g_dib);
@@ -1203,12 +1239,12 @@ static HRESULT RecreateTextFormats() {
     return S_OK;
 }
 
-static float MeasureText(const std::wstring& text, IDWriteTextFormat* fmt, float width, float maxHeight = 10000.0f) {
-    if (!g_dwFactory || !fmt || width <= 1.0f) return 0.0f;
+static float MeasureText(TextView text, IDWriteTextFormat* fmt, float width, float maxHeight = 10000.0f) {
+    if (text.empty() || !g_dwFactory || !fmt || width <= 1.0f) return 0.0f;
 
     IDWriteTextLayout* layout = nullptr;
     HRESULT hr = g_dwFactory->CreateTextLayout(
-        text.c_str(),
+        text.data(),
         static_cast<UINT32>(text.size()),
         fmt,
         width,
@@ -1270,9 +1306,8 @@ static float SlotCardHeight(const ClipSlot& slot, float cardWidth) {
         return pad + labelH + 6.0f * g_scale + std::min(maxImgH, std::max(60.0f * g_scale, imgH)) + pad;
     }
 
-    std::wstring t = slot.previewText;
-    if (t.size() > 3500) t.resize(3500);
-    float textH = MeasureText(t, g_textFormat, contentW, 180.0f * g_scale);
+    const TextView preview(slot.previewText.data(), slot.previewText.size());
+    float textH = MeasureText(preview.substr(0, 3500), g_textFormat, contentW, 180.0f * g_scale);
     textH = std::clamp(textH, 24.0f * g_scale, 180.0f * g_scale);
     return pad + labelH + 5.0f * g_scale + textH + pad;
 }
@@ -1402,13 +1437,13 @@ static void EnsureSlotHoverStorage() {
 static void DrawTextBlock(
     ID2D1RenderTarget* rt,
     IDWriteTextFormat* fmt,
-    const std::wstring& text,
+    TextView text,
     const D2D1_RECT_F& rc,
     ID2D1Brush* brush
 ) {
     if (text.empty()) return;
     rt->DrawTextW(
-        text.c_str(),
+        text.data(),
         static_cast<UINT32>(text.size()),
         fmt,
         rc,
@@ -1799,10 +1834,13 @@ static void RenderPanel() {
                 bmp->Release();
             }
         } else {
-            std::wstring t = slot.previewText;
-            if (t.size() > 3500) {
-                t.resize(3500);
-                t += L"…";
+            TextView preview(slot.previewText.data(), slot.previewText.size());
+            SecureText truncated;
+            if (preview.size() > 3500) {
+                truncated.reserve(3501);
+                truncated.insert(truncated.end(), preview.begin(), preview.begin() + 3500);
+                truncated.push_back(L'…');
+                preview = TextView(truncated.data(), truncated.size());
             }
 
             D2D1_RECT_F cr = D2D1::RectF(
@@ -1815,7 +1853,7 @@ static void RenderPanel() {
             DrawTextBlock(
                 g_dcTarget,
                 g_textFormat,
-                t,
+                preview,
                 cr,
                 textBrush
             );
@@ -1877,7 +1915,10 @@ static void RenderPanel() {
 
     const HRESULT endHr = g_dcTarget->EndDraw();
     SafeRelease(hitSurfaceBrush);
-    if (FAILED(endHr)) return;
+    if (FAILED(endHr)) {
+        WipePanelSurface();
+        return;
+    }
 
     POINT dst{ g_windowX, g_windowY };
     POINT src{ 0, 0 };
@@ -1901,6 +1942,8 @@ static void RenderPanel() {
         ULW_ALPHA
     );
     ReleaseDC(nullptr, screen);
+    // UpdateLayeredWindow retains its own copy; the writable DIB is ours.
+    WipePanelSurface();
 }
 
 static void SetStatus(const std::wstring& s) {
@@ -1952,10 +1995,21 @@ static void CycleSelection() {
     RenderPanel();
 }
 
+struct SelectionRequest {
+    HWND foreground = nullptr;
+    HWND focus = nullptr;
+    ULONGLONG deadline = 0;
+    ClipSlot slot;
+    enum class Result { Unavailable, TooLarge, Ready };
+    Result result = Result::Unavailable;
+};
+
+static HANDLE g_selectionThread = nullptr;
+static SelectionRequest g_selection;
+static bool g_selectionTimeoutReported = false;
+
 static bool ClipboardOperationBusy() {
-    return
-        g_pastePhase != PastePhase::None ||
-        g_captureSelectionPhase != CaptureSelectionPhase::None;
+    return g_clipboardLoan.backup || g_selectionThread || g_exitPending;
 }
 
 static void AddSlotToFront(ClipSlot&& slot) {
@@ -2005,7 +2059,7 @@ static void CopySelectedToClipboard() {
     }
 
     std::wstring err;
-    if (!PutSlotOnClipboard(g_slots[g_selected], err)) {
+    if (!WriteSlotToClipboard(g_slots[g_selected], 0, err)) {
         SetStatus(err);
         return;
     }
@@ -2086,128 +2140,48 @@ static void DeleteLatest() {
     }
 }
 
-static bool SendCtrlKey(WORD vk) {
-    INPUT in[4]{};
-
-    in[0].type = INPUT_KEYBOARD;
-    in[0].ki.wVk = VK_CONTROL;
-
-    in[1].type = INPUT_KEYBOARD;
-    in[1].ki.wVk = vk;
-
-    in[2].type = INPUT_KEYBOARD;
-    in[2].ki.wVk = vk;
-    in[2].ki.dwFlags = KEYEVENTF_KEYUP;
-
-    in[3].type = INPUT_KEYBOARD;
-    in[3].ki.wVk = VK_CONTROL;
-    in[3].ki.dwFlags = KEYEVENTF_KEYUP;
-
-    const UINT sent = SendInput(4, in, sizeof(INPUT));
-    if (sent == 4) {
-        return true;
-    }
-
-    INPUT up[2]{};
-    up[0].type = INPUT_KEYBOARD;
-    up[0].ki.wVk = vk;
-    up[0].ki.dwFlags = KEYEVENTF_KEYUP;
-    up[1].type = INPUT_KEYBOARD;
-    up[1].ki.wVk = VK_CONTROL;
-    up[1].ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(2, up, sizeof(INPUT));
-
-    return false;
-}
-
-static bool SendCtrlV() {
-    return SendCtrlKey('V');
-}
-
-static bool SendCtrlC() {
-    return SendCtrlKey('C');
-}
-
-static bool AnyKeyboardModifierDown() {
-    return
-        (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
-        (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
-        (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-}
-
-static bool SendPasteFromRegisteredHotkey(
-    WORD triggerVk,
-    bool restoreCtrlModifier
-) {
-    INPUT in[10]{};
+static bool SendPasteFromRegisteredHotkey(WORD triggerVk) {
+    INPUT in[13]{};
     UINT count = 0;
-
-    auto addKey = [&](WORD vk, bool keyUp) {
-        in[count].type = INPUT_KEYBOARD;
-        in[count].ki.wVk = vk;
-        in[count].ki.dwFlags =
-            keyUp ? KEYEVENTF_KEYUP : 0;
-        ++count;
+    auto addKey = [&](WORD vk, bool up) {
+        auto& event = in[count++];
+        event = INPUT{};
+        event.type = INPUT_KEYBOARD;
+        event.ki.wVk = vk;
+        if (up) event.ki.dwFlags |= KEYEVENTF_KEYUP;
+        if (vk == VK_RMENU || vk == VK_RCONTROL) event.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
     };
 
-    // The registered hotkey fires while these keys are logically down.
-    // Temporarily release them so the injected Ctrl+V is not interpreted
-    // as Alt+Ctrl+V / Ctrl+Alt+1, then restore the held modifiers.
-    if (triggerVk != 0) {
-        addKey(triggerVk, true);
+    constexpr WORD modifiers[] = {VK_LMENU, VK_RMENU, VK_LCONTROL, VK_RCONTROL};
+    bool held[std::size(modifiers)]{};
+    if (GetAsyncKeyState(triggerVk) & 0x8000) addKey(triggerVk, true);
+    for (size_t i = 0; i < std::size(modifiers); ++i) {
+        held[i] = (GetAsyncKeyState(modifiers[i]) & 0x8000) != 0;
+        if (held[i]) addKey(modifiers[i], true);
     }
 
-    if (restoreCtrlModifier) {
-        addKey(VK_CONTROL, true);
-    }
-
-    addKey(VK_MENU, true);
-
-    // Actual paste chord.
-    addKey(VK_CONTROL, false);
+    addKey(VK_LCONTROL, false);
     addKey('V', false);
     addKey('V', true);
-    addKey(VK_CONTROL, true);
+    addKey(VK_LCONTROL, true);
 
-    // Recreate the modifier-down state expected while the user is still
-    // physically holding Alt (and Ctrl for Ctrl+Alt+1). The user's real
-    // key-up later clears these states normally.
-    if (restoreCtrlModifier) {
-        addKey(VK_CONTROL, false);
+    // The backup may take long enough for the user to have released the
+    // hotkey. Restore only the modifiers still held when injection began.
+    for (size_t i = 0; i < std::size(modifiers); ++i) {
+        if (held[i]) addKey(modifiers[i], false);
     }
 
-    addKey(VK_MENU, false);
-
-    const UINT sent = SendInput(
-        count,
-        in,
-        sizeof(INPUT)
-    );
-
-    if (sent == count) {
-        return true;
+    const UINT sent = SendInput(count, in, sizeof(INPUT));
+    if (sent == count) return true;
+    if (sent) {
+        count = 0;
+        addKey('V', true);
+        addKey(VK_LCONTROL, true);
+        for (size_t i = 0; i < std::size(modifiers); ++i) {
+            if (held[i]) addKey(modifiers[i], false);
+        }
+        SendInput(count, in, sizeof(INPUT));
     }
-
-    // Best-effort modifier restoration after a partial SendInput.
-    INPUT restore[2]{};
-    UINT restoreCount = 0;
-
-    if (restoreCtrlModifier) {
-        restore[restoreCount].type = INPUT_KEYBOARD;
-        restore[restoreCount].ki.wVk = VK_CONTROL;
-        ++restoreCount;
-    }
-
-    restore[restoreCount].type = INPUT_KEYBOARD;
-    restore[restoreCount].ki.wVk = VK_MENU;
-    ++restoreCount;
-
-    SendInput(
-        restoreCount,
-        restore,
-        sizeof(INPUT)
-    );
-
     return false;
 }
 
@@ -2224,155 +2198,47 @@ static bool EnsureForegroundTarget(HWND target) {
     return GetForegroundWindow() == target;
 }
 
-static void FinishPasteState() {
-    g_pastePhase = PastePhase::None;
-    g_pasteRestoreTicks = 0;
-    g_pasteRestoreDelayTicks = 25;
-    g_pasteTempSequence = 0;
-    g_pasteBackup = ClipboardBackup{};
-    KillTimer(g_hwnd, TIMER_PASTE);
-}
-
 static void StartPasteSlot(
     int slotIndex,
     bool deleteAfterCopy,
-    WORD triggerVk,
-    bool restoreCtrlModifier
+    WORD triggerVk
 ) {
-    if (g_captureSelectionPhase !=
-        CaptureSelectionPhase::None) {
+    if (g_selectionThread || g_exitPending) {
         SetStatus(L"上一项剪贴板操作尚未结束");
         return;
     }
-
-    if (slotIndex < 0 ||
-        slotIndex >= static_cast<int>(g_slots.size())) {
+    if (slotIndex < 0 || slotIndex >= static_cast<int>(g_slots.size())) {
         SetStatus(L"当前没有可粘贴的槽位");
         return;
     }
 
-    // A running RestoreClipboard phase means the system clipboard currently
-    // contains RamClip's temporary paste data. Do NOT back it up again.
-    // Keep the original user clipboard snapshot and simply postpone restore.
-    bool continuingPasteBurst =
-        g_pastePhase == PastePhase::RestoreClipboard &&
-        g_pasteBackup.valid;
-
-    if (continuingPasteBurst &&
-        g_pasteTempSequence != 0 &&
-        GetClipboardSequenceNumber() !=
-            g_pasteTempSequence) {
-        // Someone changed the clipboard during the debounce window.
-        // Preserve that newer clipboard instead of restoring an older one.
-        FinishPasteState();
-        continuingPasteBurst = false;
-    }
-
     UpdatePasteTargetFromForeground();
-
-    if (!continuingPasteBurst) {
-        std::wstring backupErr;
-        ClipboardBackup backup;
-
-        if (!SaveClipboardBackup(backup, backupErr)) {
-            SetStatus(
-                L"为保护系统剪贴板，已取消粘贴：" +
-                backupErr
-            );
-            return;
-        }
-
-        g_pasteBackup = std::move(backup);
-    }
-
-    // Copy before a paste-and-delete operation can erase the slot.
-    ClipSlot pasteSlot = g_slots[slotIndex];
-
     if (!EnsureForegroundTarget(g_pasteTarget)) {
-        if (!continuingPasteBurst) {
-            FinishPasteState();
-        }
-
-        SetStatus(
-            L"无法切换到原粘贴窗口，已取消本次粘贴"
-        );
+        SetStatus(L"无法切换到原粘贴窗口，已取消本次粘贴");
         return;
     }
 
-    std::wstring writeErr;
-    if (!PutSlotOnClipboard(pasteSlot, writeErr)) {
-        std::wstring restoreErr;
-        const bool restored =
-            RestoreClipboardBackup(
-                g_pasteBackup,
-                restoreErr
-            );
-
-        FinishPasteState();
-
-        if (restored) {
-            SetStatus(
-                L"粘贴前写入临时剪贴板失败：" +
-                writeErr
-            );
-        } else {
-            SetStatus(
-                L"粘贴前写入临时剪贴板失败：" +
-                writeErr +
-                L"；恢复系统剪贴板也失败：" +
-                restoreErr
-            );
-        }
+    const auto& slot = g_slots[slotIndex];
+    const DWORD delay = FindFormat(slot, CF_HDROP) ? 800 : 500;
+    std::wstring error;
+    if (!WriteSlotToClipboard(slot, delay, error)) {
+        SetStatus(L"已取消粘贴：" + error);
         return;
     }
 
-    g_pasteTempSequence =
-        GetClipboardSequenceNumber();
-
-    if (!SendPasteFromRegisteredHotkey(
-            triggerVk,
-            restoreCtrlModifier
-        )) {
-        std::wstring restoreErr;
-        const bool restored =
-            RestoreClipboardBackup(
-                g_pasteBackup,
-                restoreErr
-            );
-
-        FinishPasteState();
-
-        if (restored) {
-            SetStatus(
-                L"无法发送粘贴按键；目标程序可能以更高权限运行"
-            );
-        } else {
-            SetStatus(
-                L"无法发送粘贴按键，且恢复系统剪贴板失败：" +
-                restoreErr
-            );
-        }
+    if (GetForegroundWindow() != g_pasteTarget || GetClipboardOwner() != g_hwnd ||
+        !SendPasteFromRegisteredHotkey(triggerVk)) {
+        ScheduleClipboardRestore(0);
+        const auto result = RestoreClipboardLoan();
+        SetStatus(result == RestoreResult::Retry
+            ? L"未能发送粘贴按键，正在重试恢复系统剪贴板"
+            : L"未能发送粘贴按键，已结束剪贴板借用");
         return;
     }
 
-    // Paste-and-delete now commits after the paste input was injected.
-    // This allows repeated Ctrl+Alt+1 presses to advance through slots.
-    if (deleteAfterCopy) {
-        DeleteSlotAt(slotIndex);
-    }
-
-    // Debounce clipboard restoration: every successful paste restarts the
-    // quiet-period countdown, so rapid repeated pastes share one backup.
-    g_pasteRestoreDelayTicks =
-        FindFormat(pasteSlot, CF_HDROP)
-            ? 40   // ~800 ms for file-drop consumers
-            : 25;  // ~500 ms for text/images
-
-    g_pasteRestoreTicks = 0;
-    g_pastePhase = PastePhase::RestoreClipboard;
-
-    KillTimer(g_hwnd, TIMER_PASTE);
-    SetTimer(g_hwnd, TIMER_PASTE, 20, nullptr);
+    // The slot stays available if injection fails. Applications consume the
+    // injected input asynchronously, so injection is the commit point.
+    if (deleteAfterCopy) DeleteSlotAt(slotIndex);
 }
 
 static void StartPasteSelected(bool deleteAfterCopy) {
@@ -2384,8 +2250,7 @@ static void StartPasteSelected(bool deleteAfterCopy) {
     StartPasteSlot(
         g_selected,
         deleteAfterCopy,
-        deleteAfterCopy ? '1' : '5',
-        deleteAfterCopy
+        deleteAfterCopy ? '1' : '5'
     );
 }
 
@@ -2398,50 +2263,313 @@ static void StartPasteLatest() {
     StartPasteSlot(
         0,
         false,
-        'V',
-        false
+        'V'
     );
 }
 
-static void FinishCaptureSelectionState() {
-    g_captureSelectionPhase = CaptureSelectionPhase::None;
-    g_captureSelectionTicks = 0;
-    g_captureSequenceBefore = 0;
-    g_captureTarget = nullptr;
-    g_captureBackup = ClipboardBackup{};
+struct ReleaseCom {
+    void operator()(IUnknown* value) const { value->Release(); }
+};
+
+template<class T>
+using ComPtr = std::unique_ptr<T, ReleaseCom>;
+
+static HWND FocusInWindow(HWND window) {
+    if (!window) return nullptr;
+    GUITHREADINFO info{};
+    info.cbSize = sizeof(info);
+    const DWORD thread = GetWindowThreadProcessId(window, nullptr);
+    if (!thread || !GetGUIThreadInfo(thread, &info) || info.hwndActive != window) return nullptr;
+    return info.hwndFocus;
+}
+
+static bool SelectionStillCurrent(const SelectionRequest& request) {
+    return GetTickCount64() < request.deadline &&
+        GetForegroundWindow() == request.foreground &&
+        FocusInWindow(request.foreground) == request.focus;
+}
+
+struct SelectionText {
+    BSTR value = nullptr;
+    SelectionText() = default;
+    SelectionText(const SelectionText&) = delete;
+    SelectionText& operator=(const SelectionText&) = delete;
+
+    ~SelectionText() {
+        if (value) {
+            SecureZeroMemory(value, SysStringByteLen(value) + sizeof(wchar_t));
+            SysFreeString(value);
+        }
+    }
+};
+
+static constexpr int kMaxSelectionUnits = 8 * 1024 * 1024;
+
+static void SaveTextSelection(SelectionRequest& request, ClipFormatData&& format) {
+    if (!SelectionStillCurrent(request) || format.bytes.empty()) return;
+    format.bytes.resize(format.bytes.size() + sizeof(wchar_t), 0);
+    request.slot.formats.push_back(std::move(format));
+    BuildSlotPreview(request.slot);
+    request.result = SelectionRequest::Result::Ready;
+}
+
+static bool AppendSelectionText(SecureBytes& bytes, TextView text) {
+    // CF_UNICODETEXT uses CRLF. Preserve CRLF pairs and normalize single CR/LF.
+    const size_t joinLength = bytes.empty() ? 0 : 2;
+    size_t length = text.size() + joinLength;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if ((text[i] == L'\n' && (i == 0 || text[i - 1] != L'\r')) ||
+            (text[i] == L'\r' && (i + 1 == text.size() || text[i + 1] != L'\n'))) {
+            ++length;
+        }
+    }
+    if (length > kMaxSelectionUnits - bytes.size() / sizeof(wchar_t)) return false;
+
+    const size_t start = bytes.size();
+    bytes.resize(start + length * sizeof(wchar_t));
+    auto* target = bytes.data() + start;
+    auto append = [&](wchar_t character) {
+        std::memcpy(target, &character, sizeof(character));
+        target += sizeof(character);
+    };
+    if (joinLength) {
+        append(L'\r');
+        append(L'\n');
+    }
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == L'\n' && (i == 0 || text[i - 1] != L'\r')) append(L'\r');
+        append(text[i]);
+        if (text[i] == L'\r' && (i + 1 == text.size() || text[i + 1] != L'\n')) append(L'\n');
+    }
+    return true;
+}
+
+// Classic Win32 Edit controls also expose selection offsets and text directly.
+// Read through system-marshalled messages with bounded waits and screen out
+// password controls before allocating a text buffer.
+static void ReadClassicEditSelection(SelectionRequest& request) {
+    DWORD process = 0;
+    GetWindowThreadProcessId(request.focus, &process);
+    wchar_t name[16]{};
+    if (!process || process == GetCurrentProcessId() ||
+        !GetClassNameW(request.focus, name, static_cast<int>(std::size(name))) ||
+        lstrcmpiW(name, L"Edit") != 0 || (GetWindowLongPtrW(request.focus, GWL_STYLE) & ES_PASSWORD)) {
+        return;
+    }
+    auto query = [&](UINT msg, WPARAM w, LPARAM l, DWORD_PTR& answer) {
+        return SelectionStillCurrent(request) &&
+            SendMessageTimeoutW(request.focus, msg, w, l,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 250, &answer);
+    };
+
+    DWORD_PTR password = 0;
+    if (!query(EM_GETPASSWORDCHAR, 0, 0, password) || password) return;
+    DWORD start = 0;
+    DWORD end = 0;
+    DWORD_PTR ignored = 0;
+    if (!query(EM_GETSEL, reinterpret_cast<WPARAM>(&start),
+            reinterpret_cast<LPARAM>(&end), ignored) || start >= end) return;
+
+    DWORD_PTR length = 0;
+    if (!query(WM_GETTEXTLENGTH, 0, 0, length) || end > length) return;
+    if (length > kMaxSelectionUnits) {
+        request.result = SelectionRequest::Result::TooLarge;
+        return;
+    }
+
+    SecureText text(length + 1);
+    DWORD_PTR copied = 0;
+    if (!query(WM_GETTEXT, text.size(), reinterpret_cast<LPARAM>(text.data()), copied) ||
+        copied != length) return;
+
+    DWORD latestStart = 0;
+    DWORD latestEnd = 0;
+    if (!query(EM_GETSEL, reinterpret_cast<WPARAM>(&latestStart),
+            reinterpret_cast<LPARAM>(&latestEnd), ignored) ||
+        start != latestStart || end != latestEnd) return;
+
+    ClipFormatData format{CF_UNICODETEXT, {}};
+    if (!AppendSelectionText(format.bytes, TextView(text.data() + start, end - start))) {
+        request.result = SelectionRequest::Result::TooLarge;
+        return;
+    }
+    SaveTextSelection(request, std::move(format));
+}
+
+// Runs in an MTA with no window. Requests only the selection from the
+// provider; invoking Copy would allow that provider to publish unmarked data.
+static void ReadSelectedText(SelectionRequest& request) {
+    IUIAutomation2* automationRaw = nullptr;
+    if (!SelectionStillCurrent(request) ||
+        FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&automationRaw)))) {
+        return;
+    }
+    ComPtr<IUIAutomation2> automation(automationRaw);
+    if (FAILED(automation->put_ConnectionTimeout(300)) ||
+        FAILED(automation->put_TransactionTimeout(400))) {
+        return;
+    }
+
+    IUIAutomationElement* focusedRaw = nullptr;
+    if (FAILED(automation->GetFocusedElement(&focusedRaw)) || !focusedRaw) return;
+    ComPtr<IUIAutomationElement> focused(focusedRaw);
+
+    IUIAutomationTreeWalker* walkerRaw = nullptr;
+    if (FAILED(automation->get_RawViewWalker(&walkerRaw)) || !walkerRaw) return;
+    ComPtr<IUIAutomationTreeWalker> walker(walkerRaw);
+    focused->AddRef();
+    ComPtr<IUIAutomationElement> element(focused.get());
+    ComPtr<IUIAutomationTextPattern> pattern;
+    bool inTargetWindow = false;
+    for (int i = 0; element && i < 24 && SelectionStillCurrent(request); ++i) {
+        BOOL password = FALSE;
+        if (FAILED(element->get_CurrentIsPassword(&password)) || password) return;
+
+        UIA_HWND native{};
+        if (FAILED(element->get_CurrentNativeWindowHandle(&native))) return;
+        if (native) {
+            if (GetAncestor(reinterpret_cast<HWND>(native), GA_ROOT) != request.foreground) return;
+            inTargetWindow = true;
+        }
+
+        if (!pattern) {
+            IUIAutomationTextPattern* raw = nullptr;
+            element->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&raw));
+            pattern.reset(raw);
+        }
+        if (inTargetWindow && pattern) break;
+
+        IUIAutomationElement* parent = nullptr;
+        if (FAILED(walker->GetParentElement(element.get(), &parent))) return;
+        element.reset(parent);
+    }
+
+    if (!pattern || !inTargetWindow || !SelectionStillCurrent(request)) return;
+    IUIAutomationTextRangeArray* rangesRaw = nullptr;
+    if (FAILED(pattern->GetSelection(&rangesRaw)) || !rangesRaw) return;
+    ComPtr<IUIAutomationTextRangeArray> ranges(rangesRaw);
+    int count = 0;
+    if (FAILED(ranges->get_Length(&count)) || count <= 0) return;
+
+    if (count > 1024) {
+        request.result = SelectionRequest::Result::TooLarge;
+        return;
+    }
+
+    ClipFormatData format{CF_UNICODETEXT, {}};
+    for (int i = 0; i < count; ++i) {
+        if (!SelectionStillCurrent(request)) return;
+        IUIAutomationTextRange* rangeRaw = nullptr;
+        if (FAILED(ranges->GetElement(i, &rangeRaw)) || !rangeRaw) return;
+        ComPtr<IUIAutomationTextRange> range(rangeRaw);
+        SelectionText text;
+        const int remaining = kMaxSelectionUnits - static_cast<int>(format.bytes.size() / sizeof(wchar_t));
+        if (FAILED(range->GetText(remaining + 1, &text.value))) return;
+        const size_t length = SysStringLen(text.value);
+        if (!length) continue;
+        if (!AppendSelectionText(format.bytes, TextView(text.value, length))) {
+            request.result = SelectionRequest::Result::TooLarge;
+            return;
+        }
+    }
+
+    if (format.bytes.empty() || !SelectionStillCurrent(request)) return;
+    IUIAutomationElement* currentRaw = nullptr;
+    if (FAILED(automation->GetFocusedElement(&currentRaw)) || !currentRaw) return;
+    ComPtr<IUIAutomationElement> current(currentRaw);
+    BOOL sameFocus = FALSE;
+    if (FAILED(automation->CompareElements(focused.get(), current.get(), &sameFocus)) ||
+        !sameFocus || !SelectionStillCurrent(request)) return;
+
+    SaveTextSelection(request, std::move(format));
+}
+
+static unsigned __stdcall CaptureSelectionWorker(void* context) {
+    auto& request = *static_cast<SelectionRequest*>(context);
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    try {
+        if (SUCCEEDED(initialized)) ReadSelectedText(request);
+        if (request.result == SelectionRequest::Result::Unavailable && SelectionStillCurrent(request)) {
+            ReadClassicEditSelection(request);
+        }
+    } catch (const std::bad_alloc&) {
+        request.slot = ClipSlot{};
+    }
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    return 0;
+}
+
+static void FinishSelectionRequest() {
+    CloseHandle(g_selectionThread);
+    g_selectionThread = nullptr;
+    g_selection = SelectionRequest{};
+    g_selectionTimeoutReported = false;
     KillTimer(g_hwnd, TIMER_CAPTURE_SELECTION);
 }
 
 static void StartCaptureSelectionToLatest() {
-    if (g_pastePhase != PastePhase::None ||
-        g_captureSelectionPhase != CaptureSelectionPhase::None) {
+    if (ClipboardOperationBusy()) {
         SetStatus(L"上一项剪贴板操作尚未结束");
         return;
     }
 
-    HWND fg = GetForegroundWindow();
-    if (!fg || fg == g_hwnd || fg == g_instructionHwnd) {
-        SetStatus(L"没有可复制选区的前台窗口");
+    const HWND foreground = GetForegroundWindow();
+    const HWND focus = FocusInWindow(foreground);
+    if (!focus || foreground == g_hwnd || foreground == g_instructionHwnd) {
+        SetStatus(L"没有可复制文字选区的前台控件");
         return;
     }
 
-    std::wstring err;
-    ClipboardBackup backup;
-
-    if (!SaveClipboardBackup(backup, err)) {
-        SetStatus(
-            L"为保护系统剪贴板，已取消 Alt+C：" + err
-        );
+    if (!SetTimer(g_hwnd, TIMER_CAPTURE_SELECTION, 20, nullptr)) {
+        SetStatus(L"无法启动选区读取计时器");
         return;
     }
 
-    g_captureTarget = fg;
-    g_captureBackup = std::move(backup);
-    g_captureSelectionPhase = CaptureSelectionPhase::WaitModifiers;
-    g_captureSelectionTicks = 0;
+    g_selection.foreground = foreground;
+    g_selection.focus = focus;
+    g_selection.deadline = GetTickCount64() + 2000;
+    g_selectionThread = reinterpret_cast<HANDLE>(_beginthreadex(
+        nullptr, 0, CaptureSelectionWorker, &g_selection, 0, nullptr
+    ));
+    if (!g_selectionThread) {
+        g_selection = SelectionRequest{};
+        KillTimer(g_hwnd, TIMER_CAPTURE_SELECTION);
+        SetStatus(L"无法启动选区读取");
+    }
+}
 
-    KillTimer(g_hwnd, TIMER_CAPTURE_SELECTION);
-    SetTimer(g_hwnd, TIMER_CAPTURE_SELECTION, 20, nullptr);
+static void PollSelectionRequest() {
+    if (!g_selectionThread) return;
+    const bool timedOut = GetTickCount64() >= g_selection.deadline;
+    if (WaitForSingleObject(g_selectionThread, 0) != WAIT_OBJECT_0) {
+        if (timedOut && !g_exitPending && !g_selectionTimeoutReported) {
+            g_selectionTimeoutReported = true;
+            SetStatus(L"读取文字选区超时");
+        }
+        return;
+    }
+    const bool timeoutReported = g_selectionTimeoutReported;
+    const auto result = g_selection.result;
+    ClipSlot slot;
+    if (!g_exitPending && result == SelectionRequest::Result::Ready &&
+        SelectionStillCurrent(g_selection)) {
+        slot = std::move(g_selection.slot);
+    }
+    FinishSelectionRequest();
+    if (g_exitPending) return;
+
+    if (!slot.formats.empty()) {
+        AddSlotToFront(std::move(slot));
+        if (g_panelVisible) SetStatus(L"已将选中文字加入槽位 1");
+        else MessageBeep(MB_OK);
+    } else if (timedOut) {
+        if (!timeoutReported) SetStatus(L"读取文字选区超时");
+    } else if (result == SelectionRequest::Result::TooLarge) {
+        SetStatus(L"选中文字超过大小上限");
+    } else {
+        SetStatus(L"未能读取文字选区，目标控件可能不支持 UI Automation 文字选区");
+    }
 }
 
 static int HitTestSlot(float clientY);
@@ -2882,6 +3010,7 @@ static LRESULT CALLBACK WndProc(
         return 0;
 
     case WM_HOTKEY:
+        if (g_exitPending) return 0;
         switch (static_cast<int>(wParam)) {
         case HK_TOGGLE:
             TogglePanel();
@@ -2892,7 +3021,7 @@ static LRESULT CALLBACK WndProc(
             break;
 
         case HK_EXIT:
-            DestroyWindow(hwnd);
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
             break;
 
         case HK_GLOBAL_CAPTURE:
@@ -2974,191 +3103,62 @@ static LRESULT CALLBACK WndProc(
         }
 
         if (wParam == TIMER_PASTE) {
-            if (g_pastePhase !=
-                PastePhase::RestoreClipboard) {
-                KillTimer(hwnd, TIMER_PASTE);
-                return 0;
-            }
+            if (!g_clipboardLoan.backup) return 0;
+            const ULONGLONG now = GetTickCount64();
+            if (now < g_clipboardLoan.restoreAt) return 0;
 
-            ++g_pasteRestoreTicks;
-
-            if (g_pasteRestoreTicks <
-                g_pasteRestoreDelayTicks) {
-                return 0;
-            }
-
-            if (g_pasteTempSequence != 0 &&
-                GetClipboardSequenceNumber() !=
-                    g_pasteTempSequence) {
-                FinishPasteState();
-
-                if (g_panelVisible) {
-                    SetStatus(
-                        L"系统剪贴板已被其他程序更新，保留新内容"
-                    );
+            const auto result = RestoreClipboardLoan();
+            if (result == RestoreResult::Retry) {
+                g_clipboardLoan.restoreAt = now + 100;
+                if (g_clipboardLoan.reportAt && now >= g_clipboardLoan.reportAt) {
+                    g_clipboardLoan.reportAt = 0;
+                    SetStatus(L"暂时无法恢复系统剪贴板，将继续重试");
                 }
-                return 0;
+            } else if (g_exitPending) {
+                if (!g_selectionThread) DestroyWindow(hwnd);
+            } else if (g_panelVisible) {
+                SetStatus(result == RestoreResult::Restored
+                    ? L"已恢复系统剪贴板"
+                    : L"系统剪贴板已更新，保留新内容");
             }
-
-            std::wstring err;
-            if (RestoreClipboardBackup(
-                    g_pasteBackup,
-                    err
-                )) {
-                FinishPasteState();
-
-                if (g_panelVisible) {
-                    SetStatus(L"已恢复系统剪贴板");
-                }
-                return 0;
-            }
-
-            // Keep retrying for about 3 seconds total. A new paste hotkey
-            // during this period resets g_pasteRestoreTicks to zero.
-            if (g_pasteRestoreTicks >= 150) {
-                FinishPasteState();
-                SetStatus(
-                    L"粘贴完成，但恢复系统剪贴板失败：" +
-                    err
-                );
-            }
-
             return 0;
         }
 
         if (wParam == TIMER_CAPTURE_SELECTION) {
-            if (g_captureSelectionPhase ==
-                CaptureSelectionPhase::None) {
-                KillTimer(
-                    hwnd,
-                    TIMER_CAPTURE_SELECTION
-                );
-                return 0;
+            PollSelectionRequest();
+            if (g_exitPending && !g_selectionThread && !g_clipboardLoan.backup) {
+                DestroyWindow(hwnd);
             }
-
-            if (g_captureSelectionPhase ==
-                CaptureSelectionPhase::WaitModifiers) {
-                ++g_captureSelectionTicks;
-
-                if (!AnyKeyboardModifierDown() ||
-                    g_captureSelectionTicks > 100) {
-                    if (!EnsureForegroundTarget(
-                            g_captureTarget
-                        )) {
-                        FinishCaptureSelectionState();
-                        SetStatus(
-                            L"无法切换到原复制窗口，已取消 Alt+C"
-                        );
-                        return 0;
-                    }
-
-                    g_captureSequenceBefore =
-                        GetClipboardSequenceNumber();
-
-                    if (!SendCtrlC()) {
-                        FinishCaptureSelectionState();
-                        SetStatus(
-                            L"无法发送 Ctrl+C；目标程序可能以更高权限运行"
-                        );
-                        return 0;
-                    }
-
-                    g_captureSelectionPhase =
-                        CaptureSelectionPhase::WaitClipboard;
-                    g_captureSelectionTicks = 0;
-                }
-
-                return 0;
-            }
-
-            if (g_captureSelectionPhase ==
-                CaptureSelectionPhase::WaitClipboard) {
-                ++g_captureSelectionTicks;
-
-                const DWORD currentSequence =
-                    GetClipboardSequenceNumber();
-
-                const bool changed =
-                    currentSequence !=
-                    g_captureSequenceBefore;
-
-                if (changed) {
-                    ClipSlot slot;
-                    std::wstring captureErr;
-
-                    if (!CaptureClipboard(
-                            slot,
-                            captureErr
-                        )) {
-                        if (g_captureSelectionTicks < 50) {
-                            return 0;
-                        }
-
-                        std::wstring restoreErr;
-                        RestoreClipboardBackup(
-                            g_captureBackup,
-                            restoreErr
-                        );
-
-                        FinishCaptureSelectionState();
-
-                        SetStatus(
-                            L"无法读取当前选中内容：" +
-                            captureErr
-                        );
-                        return 0;
-                    }
-
-                    std::wstring restoreErr;
-                    const bool restored =
-                        RestoreClipboardBackup(
-                            g_captureBackup,
-                            restoreErr
-                        );
-
-                    FinishCaptureSelectionState();
-                    AddSlotToFront(std::move(slot));
-
-                    if (!restored) {
-                        SetStatus(
-                            L"选中内容已加入槽位 1，但恢复系统剪贴板失败：" +
-                            restoreErr
-                        );
-                    } else if (g_panelVisible) {
-                        SetStatus(L"选中内容已加入槽位 1");
-                    }
-
-                    return 0;
-                }
-
-                if (g_captureSelectionTicks >= 50) {
-                    std::wstring restoreErr;
-                    const bool restored =
-                        RestoreClipboardBackup(
-                            g_captureBackup,
-                            restoreErr
-                        );
-
-                    FinishCaptureSelectionState();
-
-                    if (!restored) {
-                        SetStatus(
-                            L"未检测到可复制选区，且恢复系统剪贴板失败：" +
-                            restoreErr
-                        );
-                    } else {
-                        SetStatus(
-                            L"未检测到可复制的选中内容"
-                        );
-                    }
-                }
-
-                return 0;
-            }
+            return 0;
         }
         break;
 
+    case WM_CLOSE:
+        g_exitPending = true;
+        if (g_clipboardLoan.backup) {
+            ScheduleClipboardRestore(0);
+            if (RestoreClipboardLoan() == RestoreResult::Retry) {
+                SetStatus(L"正在恢复系统剪贴板，恢复后退出");
+                return 0;
+            }
+        }
+        if (!g_selectionThread) DestroyWindow(hwnd);
+        return 0;
+
+    case WM_ENDSESSION:
+        if (wParam) {
+            g_exitPending = true;
+            if (g_clipboardLoan.backup) RestoreClipboardLoan();
+            g_slots.clear();
+            WipePanelSurface();
+        }
+        return 0;
+
     case WM_DESTROY:
+        if (g_clipboardLoan.backup) RestoreClipboardLoan();
+        FinishClipboardLoan();
+        g_slots.clear();
+        DestroySurface();
         UnregisterPanelHotkeys();
         RemovePanelMouseHook();
 
@@ -3453,6 +3453,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&msg);
     }
 
+    if (g_selectionThread) {
+        WaitForSingleObject(g_selectionThread, INFINITE);
+        FinishSelectionRequest();
+    }
     DestroyInstructionSurface();
     DestroySurface();
 

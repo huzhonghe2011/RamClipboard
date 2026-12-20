@@ -36,7 +36,9 @@ $Libraries = @(
     "-ldwrite",
     "-lgdi32",
     "-luser32",
-    "-lshell32"
+    "-lshell32",
+    "-lole32",
+    "-loleaut32"
 )
 
 function Get-ImportedDllNames {
